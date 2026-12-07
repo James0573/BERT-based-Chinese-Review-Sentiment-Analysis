@@ -1,88 +1,178 @@
-import torch #PyTorch库
-from dataset_process import MyDataset #加载自定义数据集类MyDataset，用于处理和加载训练数据
-from torch.utils.data import DataLoader #PyTorch的数据加载器DataLoader，用于批量加载数据
-from net import Model #加载下游预训练网络
-from transformers import BertTokenizer #加载BERT分词器
-from torch.optim import AdamW #加载AdamW优化器
+"""训练入口。每次实验使用独立目录，训练过程中不读取测试集。"""
 
-DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-EPOCHS = 100 #训练轮数
+if not __package__:
+    import sys
+    from pathlib import Path
 
-tokenizer = BertTokenizer.from_pretrained(r"/Users/guoyanheng/Documents/code/shop_comments_train/model/models--google-bert--bert-base-chinese/snapshots/8f23c25b06e129b6c986331a13d8d025a92cf0ea") #加载BERT分词器，用于将文本转换为模型可接受的输入格式
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "network"
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader, WeightedRandomSampler
+from transformers import BertTokenizer, set_seed
+
+from .dataset_process import DEFAULT_DATA, Cleaner, MyDataset, collator, overlap
+from .inference import save_bundle, write_json
+from .metrics import evaluate, rank, select_threshold
+from .net import Model, choose_device
+from .validation import collect
 
 
-#定义函数对数据编码
-def collate_fn(data):
-    #将文本和标签分开
-    sentences =[i[0] for i in data] #提取数据中的句子
-    labels = [i[1] for i in data] #提取数据中的标签
-
-    #调用tokenizer对文本进行编码
-    data=tokenizer(
-        text=sentences, #将句子列表传入分词器进行批量编码
-        truncation=True, #截断文本，超过最大长度的部分将被截断, 
-        max_length=350, #最大长度为350个token,
-        return_tensors='pt' ,# 返回PyTorch张量, 
-        padding='max_length', #补齐到最大长度，短于最大长度的部分将被填充
-        return_length=True # 返回编码后的文本长度
+def arguments():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    # 向量化，包括input_ids、attention_mask和token_type_ids，以及将标签转换为张量形式。
-    input_ids=data["input_ids"] #获取编码后的输入ID
-    attention_mask=data["attention_mask"] #获取注意力掩码
-    token_type_ids=data["token_type_ids"] #获取token类型ID
+    p.add_argument("--data", default=str(DEFAULT_DATA), help="Arrow 或 CSV 目录")
+    p.add_argument(
+        "--model", default="google-bert/bert-base-chinese", help="模型名或本地目录"
+    )
+    p.add_argument("--out", default="runs/default", help="新的实验目录")
+    p.add_argument(
+        "--strategy",
+        choices=["frozen", "partial", "full"],
+        default="partial",
+        help="训练策略",
+    )
+    p.add_argument("--last-n", type=int, default=2, help="partial 解冻最后几层")
+    p.add_argument("--epochs", type=int, default=8)
+    p.add_argument("--patience", type=int, default=2)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--max-length", type=int, default=128)
+    p.add_argument("--head-lr", type=float, default=1e-4)
+    p.add_argument("--encoder-lr", type=float, default=2e-5)
+    p.add_argument(
+        "--layer-decay", type=float, default=0.9, help="每向低层移动一层的学习率乘数"
+    )
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument(
+        "--negative-weight", type=float, default=1.0, help="负面类交叉熵权重"
+    )
+    p.add_argument(
+        "--oversample", type=float, default=1.0, help="负面样本相对抽样权重，1 表示关闭"
+    )
+    p.add_argument(
+        "--min-precision", type=float, help="在验证集负面精确率约束下最大化召回"
+    )
+    p.add_argument("--lexicon", help="自定义 JSON 词典，替换内置词典")
+    p.add_argument("--raw", action="store_true", help="关闭文本归一化，用于对照实验")
+    p.add_argument("--device", default="auto")
+    p.add_argument("--seed", type=int, default=42)
+    a = p.parse_args()
+    if min(a.epochs, a.patience, a.batch_size) < 1 or a.max_length < 2:
+        p.error("epochs、patience、batch-size 必须为正，max-length 至少为 2")
+    if min(a.head_lr, a.encoder_lr, a.negative_weight) <= 0 or a.oversample < 1:
+        p.error("学习率、负面损失权重必须为正，oversample 至少为 1")
+    if not 0 < a.layer_decay <= 1 or a.weight_decay < 0:
+        p.error("layer-decay 应在 (0,1] 内，weight-decay 不得为负")
+    if a.min_precision is not None and not 0 <= a.min_precision <= 1:
+        p.error("min-precision 必须在 [0,1] 内")
+    return a
 
-    #处理标签，向量化为张量形式
-    labels=torch.LongTensor(labels) #将标签转换为张量
 
-    return input_ids,attention_mask,token_type_ids,labels #返回处理后的数据
+def train_epoch(model, batches, device, optimizer, loss_fn):
+    model.train()
+    total_loss = total_weight = 0.0
+    for inputs, labels in batches:
+        labels = labels.to(device)
+        optimizer.zero_grad(set_to_none=True)
+        logits = model(**inputs.to(device))
+        loss = loss_fn(logits, labels)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("训练损失非有限值，请检查学习率与数据")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+        weight = loss_fn.weight[labels].sum().item()
+        total_loss += loss.item() * weight
+        total_weight += weight
+    return total_loss / total_weight
 
 
+def main():
+    a = arguments()
+    out = Path(a.out)
+    if out.exists():
+        raise SystemExit(f"{out} 已存在，请指定新的 --out 目录以保留历史结果")
+    set_seed(a.seed)
+    device = choose_device(a.device)
+    cleaner = Cleaner.from_file(a.lexicon, enabled=not a.raw)
+    train = MyDataset("train", a.data, cleaner)
+    valid = MyDataset("validation", a.data, cleaner)
+    counts = [Counter(label for _, label in split.rows) for split in (train, valid)]
+    if any(set(c) != {0, 1} for c in counts):
+        raise ValueError("训练集与验证集都需要包含两类样本")
+    duplicates = overlap(train, valid)
+    if duplicates:
+        print(f"注意：验证集中有 {duplicates} 条规范化文本也出现在训练集。请核查划分。")
 
-#创建数据集，调用MyDataset类，传入训练集的划分参数"train"
-train_dataset = MyDataset("train") 
+    tokenizer = BertTokenizer.from_pretrained(a.model)
+    model = Model(a.model)
+    if a.max_length > model.bert.config.max_position_embeddings:
+        raise ValueError("max-length 超过模型位置编码长度")
+    model.configure(a.strategy, a.last_n)
+    model.to(device)
+    groups = model.optimizer_groups(
+        a.head_lr, a.encoder_lr, a.layer_decay, a.weight_decay
+    )
+    optimizer = torch.optim.AdamW(groups)
+    loss_fn = torch.nn.CrossEntropyLoss(
+        weight=torch.tensor([a.negative_weight, 1.0], device=device)
+    )
+    sampler = None
+    if a.oversample > 1:
+        weights = [a.oversample if label == 0 else 1.0 for _, label in train.rows]
+        sampler = WeightedRandomSampler(
+            weights, num_samples=len(train), replacement=True
+        )
+    options = dict(
+        batch_size=a.batch_size, collate_fn=collator(tokenizer, a.max_length)
+    )
+    batches = DataLoader(train, shuffle=sampler is None, sampler=sampler, **options)
+    validation = DataLoader(valid, shuffle=False, **options)
+    info = dict(
+        device=str(device),
+        train_counts=counts[0],
+        validation_counts=counts[1],
+        overlapping_validation_rows=duplicates,
+        trainable_parameters=sum(
+            p.numel() for p in model.parameters() if p.requires_grad
+        ),
+    )
+    out.mkdir(parents=True)
+    write_json(out / "config.json", dict(arguments=vars(a), **info))
+    print(info)
+    best, best_epoch = None, 0
+    for epoch in range(1, a.epochs + 1):
+        loss = train_epoch(model, batches, device, optimizer, loss_fn)
+        labels, scores = collect(model, validation, device)
+        metrics = select_threshold(labels, scores, a.min_precision)
+        row = dict(
+            epoch=epoch,
+            train_loss=loss,
+            validation=metrics,
+            at_half=evaluate(labels, scores, 0.5),
+        )
+        with (out / "history.jsonl").open("a", encoding="utf-8") as log:
+            print(json.dumps(row, allow_nan=False), file=log)
+        print(json.dumps(row))
+        score = rank(metrics, a.min_precision)
+        if best is None or score > rank(best, a.min_precision):
+            save_bundle(
+                out / "best", model, tokenizer, cleaner, a.max_length, metrics, epoch
+            )
+            best, best_epoch = metrics, epoch
+        elif epoch - best_epoch >= a.patience:
+            print(f"验证集连续 {a.patience} 轮未改善，提前停止")
+            break
+    if best.get("constraint_met") is False:
+        print("警告：验证集没有满足精确率约束的候选，已回退至最高 Macro-F1。")
+    print(f"最佳轮次 {best_epoch}，推理包位于 {out / 'best'}")
 
-#创建数据加载器
-train_dataloader = DataLoader(
-    dataset=train_dataset, #训练数据集
-    batch_size=32, #一次加载32条数据
-    shuffle=True,#打乱数据
-    drop_last=True,#最后一个batch如果不够32条数据，则丢弃
-    collate_fn=collate_fn #采用自定义的collate_fn函数，对每个batch的数据进行编码和处理
-    ) 
 
 if __name__ == "__main__":
-    # 在这里可以添加训练循环或其他主程序逻辑
-    print(f"Using device: {DEVICE}") #打印当前使用的设备
-    
-    model = Model().to(DEVICE) #将模型移动到指定设备
-    optimizer = AdamW(model.fc.parameters(), lr=1e-4) #定义优化器，使用AdamW优化器，学习率为1e-4,且只优化全连接层（fc）的参数
-    loss_fn = torch.nn.CrossEntropyLoss("mean") #定义损失函数，已经包含softmax操作，希望接收未归一化的logits作为输入,mean表示返回一个batch的平均损失值
-    model.train() #将模型设置为训练模式
-    
-    print(f"Starting training for {EPOCHS} epochs") #打印训练开始信息
-
-
-    for epoch in range(EPOCHS):#遍历每个训练轮数
-        
-        for i, (input_ids, attention_mask, token_type_ids, labels) in enumerate(train_dataloader):
-            input_ids = input_ids.to(DEVICE)
-            attention_mask = attention_mask.to(DEVICE)
-            token_type_ids = token_type_ids.to(DEVICE)
-            labels = labels.to(DEVICE)
-
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask, token_type_ids=token_type_ids)#前向传播计算输出
-            loss = loss_fn(outputs, labels) #计算损失，将未归一化的logits传入损失函数，损失函数内部会进行softmax操作，得到每个类别的概率分布
-            
-            optimizer.zero_grad() #清空梯度
-            loss.backward() #反向传播计算梯度
-            optimizer.step() #更新模型参数
-
-            if i%5 == 0: #每5个batch打印一次损失
-            
-                outputs = outputs.argmax(dim=1) #将类别概率转换为预测的类别索引
-
-                accuracy = (outputs == labels).float().mean().item() #计算当前batch的准确率
-                print(i,epoch,accuracy,loss.item()) #打印当前batch的索引、当前轮数、准确率和损失
-
-        torch.save(model.state_dict(), f"/Users/guoyanheng/Documents/code/shop_comments_train/network/trained_model/{epoch}BertModel.pt") #保存训练后的模型参数
-        print(f"Saved model for epoch {epoch}") #打印模型保存信息
+    main()

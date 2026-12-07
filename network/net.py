@@ -1,35 +1,77 @@
-#上游为预训练模型
-#预训练模型输出，传递给下游微调模型
-from turtle import forward 
+"""BERT 最后一层 CLS 表示 + 二分类头。"""
 
-import torch 
-from transformers import AutoModel
-
-#from trainer import DEVICE
-
-#配置GPU优先
-DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-print(DEVICE) 
-
-#加载预训练模型
-pretrained = AutoModel.from_pretrained("/Users/guoyanheng/Documents/code/shop_comments_train/model/models--google-bert--bert-base-chinese/snapshots/8f23c25b06e129b6c986331a13d8d025a92cf0ea").to(DEVICE)
-print(pretrained)
-
-#定义下游任务模型（将主干网络提取特征并分类）
-class Model(torch.nn.Module):#继承自torch.nn.Module的类，表示一个神经网络模型
-    
-    def __init__(self): #类的构造函数，用于初始化模型的参数和结构
-        super().__init__() #调用父类的构造函数，初始化模型的基本属性
-        self.fc=torch.nn.Linear(768, 2) #定义一个全连接层，输入维度为768(预训练模型的输出维度)  ，输出维度为2（类别数），用于分类任务
-    
-    def forward(self,input_ids,attention_mask,token_type_ids): #模型的前向传播函数，用于定义输入数据如何经过模型计算得到输出结果
-        
-        #上游任务BERT不参与训练，冻结BERT的参数，只用于提取特征
-        with torch.no_grad():
-            out = pretrained(input_ids=input_ids, attention_mask=attention_mask, token_type_ids=token_type_ids) 
-        #下游任务二分类模型参与训练
-        out=self.fc(out.last_hidden_state[:,0]) #只取上游模型的最后一层的[CLS]标记的输出作为特征向量，传入全连接层进行分类
-        #out=out.softmax(dim=1) #对输出进行softmax归一化，得到每个类别的概率分布
-        return out #返回全连接层的输出，即未归一化的logits
+import torch
+from torch import nn
+from transformers import BertModel
 
 
+def choose_device(name="auto"):
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+
+
+class Model(nn.Module):
+    def __init__(self, backbone="google-bert/bert-base-chinese", dropout=0.1):
+        super().__init__()
+        self.bert = BertModel.from_pretrained(backbone, add_pooling_layer=False)
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(self.bert.config.hidden_size, 2)
+
+    def forward(self, input_ids, attention_mask, token_type_ids=None):
+        output = self.bert(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            token_type_ids=token_type_ids,
+        )
+        return self.fc(self.dropout(output.last_hidden_state[:, 0]))
+
+    def configure(self, strategy, last_n):
+        layers = self.bert.encoder.layer
+        self.bert.requires_grad_(strategy == "full")
+        if strategy == "partial":
+            if not 1 <= last_n <= len(layers):
+                raise ValueError(f"--last-n 需要在 1 到 {len(layers)} 之间")
+            for layer in layers[-last_n:]:
+                layer.requires_grad_(True)
+        elif strategy not in {"frozen", "full"}:
+            raise ValueError(f"未知训练策略 {strategy}")
+        self.fc.requires_grad_(True)
+
+    def train(self, mode=True):
+        super().train(mode)
+        # 冻结模块使用固定特征，避免 train() 重新打开其 dropout。
+        if mode:
+            for module in [self.bert.embeddings, *self.bert.encoder.layer]:
+                if not any(p.requires_grad for p in module.parameters()):
+                    module.eval()
+        return self
+
+    def optimizer_groups(self, head_lr, encoder_lr, layer_decay, weight_decay):
+        layers = self.bert.encoder.layer
+        blocks = [(self.fc, head_lr)]
+        blocks.extend(
+            (layer, encoder_lr * layer_decay**depth)
+            for depth, layer in enumerate(reversed(layers))
+        )
+        blocks.append((self.bert.embeddings, encoder_lr * layer_decay ** len(layers)))
+        groups = []
+        for block, lr in blocks:
+            # 偏置及 LayerNorm 的一维参数不施加权重衰减。
+            for decay in (True, False):
+                params = [
+                    p
+                    for p in block.parameters()
+                    if p.requires_grad and (p.ndim > 1) == decay
+                ]
+                if params:
+                    groups.append(
+                        dict(
+                            params=params,
+                            lr=lr,
+                            weight_decay=weight_decay if decay else 0.0,
+                        )
+                    )
+        return groups

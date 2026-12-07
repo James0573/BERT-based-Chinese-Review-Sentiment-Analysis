@@ -1,53 +1,34 @@
-import torch
-from net import Model
-from transformers import BertTokenizer
+"""命令行单条或交互式情感预测。"""
+
+import argparse
+import json
+from network.inference import Predictor
 
 
-DEVICE = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-
-tokenizer = BertTokenizer.from_pretrained(
-    r"/Users/guoyanheng/Documents/code/shop_comments_train/model/models--google-bert--bert-base-chinese/snapshots/8f23c25b06e129b6c986331a13d8d025a92cf0ea")
-
-def  data_loader(sentence):
-    data = tokenizer(
-            text=[sentence],
-            truncation=True,
-            max_length=350,
-            return_tensors="pt",
-            padding="max_length",
-        )
-    
-    input_ids = data["input_ids"]
-    attention_mask = data["attention_mask"]
-    token_type_ids = data["token_type_ids"]
-    
-    return input_ids, attention_mask, token_type_ids
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", nargs="?", default="runs/default/best")
+    parser.add_argument("--text")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--legacy-backbone", help="旧版 .pt 对应的 BERT 模型目录或名称")
+    args = parser.parse_args()
+    predictor = Predictor(args.model, args.device, args.legacy_backbone)
+    while True:
+        try:
+            text = (
+                args.text
+                if args.text is not None
+                else input("请输入评论（q 退出）：").strip()
+            )
+        except EOFError:
+            break
+        if args.text is None and text.lower() == "q":
+            break
+        if text.strip():
+            print(json.dumps(predictor.predict([text])[0], ensure_ascii=False))
+        if args.text is not None:
+            break
 
 
 if __name__ == "__main__":
-
-    model = Model().to(DEVICE)
-    model.load_state_dict(torch.load("/Users/guoyanheng/Documents/code/shop_comments_train/network/trained_model/2BertModel.pt",map_location=DEVICE))
-    model.eval()
-
-    while True:
-        text = input("请输入评论（输入 q 退出）：").strip()
-
-        if text.lower() == "q":
-            break
-        if not text:
-            print("评论不能为空，请重新输入。")
-            continue
-
-        input_ids, attention_mask, token_type_ids = data_loader(text)
-
-        input_ids = input_ids.to(DEVICE)
-        attention_mask = attention_mask.to(DEVICE)
-        token_type_ids = token_type_ids.to(DEVICE)
-
-        with torch.no_grad():
-            outputs = model(input_ids=input_ids,attention_mask=attention_mask,token_type_ids=token_type_ids)
-            label = outputs.argmax(dim=1).item()
-
-        sentiment = "optimistic" if label == 1 else "negative"
-        print(f"标签：{label}，情感：{sentiment}")
+    main()

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+.DS_Store
+runs/
+model/
+network/trained_model/
+*.pt
+*.safetensors
+local_data/
