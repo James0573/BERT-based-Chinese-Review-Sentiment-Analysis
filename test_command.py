@@ -10,7 +10,7 @@ def main():
     parser.add_argument("model", nargs="?", default="runs/default/best")
     parser.add_argument("--text")
     parser.add_argument("--device", default="auto")
-    parser.add_argument("--legacy-backbone", help="旧版 .pt 对应的 BERT 模型目录或名称")
+    parser.add_argument("--legacy-backbone", help="旧版 .pt 对应的模型目录或名称")
     args = parser.parse_args()
     predictor = Predictor(args.model, args.device, args.legacy_backbone)
     while True:
