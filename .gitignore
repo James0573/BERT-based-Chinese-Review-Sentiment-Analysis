@@ -10,3 +10,4 @@ network/trained_model/
 *.pt
 *.safetensors
 local_data/
+#gitignore
